@@ -1,6 +1,6 @@
 # ADR-001: Consume mandates on dispatch, reconcile on settlement; revocation is a measured SLA
 
-**Status:** Accepted (demonstration artefact, synthetic context)
+**Status:** Accepted (demonstration artefact, synthetic context); amended 28 December 2026 — see amendment at the end
 **Date:** 26 December 2026
 **Companion to:** the paper "Agent Identity Is the New IAM"
 
@@ -89,3 +89,79 @@ both were sharpened by peer discussion after the paper was published:
   (RFC 8693/9396/9449, SPIFFE), durable mandate store with crash-recovery
   test, asynchronous revocation with deadline and breach alerting,
   risk-tiered maker–checker approval state.
+
+
+## Amendment, 28 December 2026: pending is not failed; one live mandate per business reference
+
+**The original decision had a double-payment flaw, found on review and
+fixed openly rather than rewritten away.**
+
+As first implemented, `reconcile()` resolved `unknown` to `failed`
+whenever the gateway status lookup found no receipt. That treats "no
+receipt yet" as "no payment will ever commit", which distributed
+payment systems do not guarantee. The failure sequence:
+
+1. A payment times out before commit; the mandate is `unknown`.
+2. Reconciliation finds no receipt and marks the mandate `failed`.
+3. Operations issue a new mandate for the same invoice — a new mandate
+   means a new idempotency key, so gateway deduplication cannot help —
+   and it pays.
+4. The first, supposedly failed payment commits late. The invoice has
+   been debited twice.
+
+The original test suite even encoded the flawed assumption:
+`test_timeout_before_commit_reconciles_failed_no_reuse` asserted that
+no-receipt reconciliation marks `failed`. That test has been corrected,
+with the change explained in its docstring; the other 16 original tests
+are unchanged.
+
+### Amended decision
+
+Two independent controls, either of which alone would have prevented
+the double debit:
+
+1. **UNKNOWN resolves only on a gateway-confirmed final outcome.**
+   Gateway status is now explicitly `pending | settled | failed`
+   (`GatewayStatus` / `GatewayOutcome`). `pending` — including a key
+   the gateway has never seen, which may still arrive late — leaves the
+   mandate `unknown`. Only final `settled` or final `failed` resolves
+   it. A confirmed final failure also tombstones the idempotency key,
+   so a late arrival is refused rather than debited. For backward
+   compatibility, a legacy gateway whose `status()` returns a receipt
+   or `None` can still settle a mandate, but `None` no longer marks
+   `failed`: the old contract cannot distinguish pending from final
+   failure, so it is not allowed to fail anything.
+2. **One live mandate per business reference.** `issue()` now requires
+   a keyword-only `business_reference` (e.g. `invoice:INV-1`). It is
+   required rather than optional because an optional guard is no guard:
+   a caller who forgets it would silently lose duplicate protection.
+   A second mandate for the same reference raises
+   `DuplicateBusinessReference` while an earlier mandate is `issued`,
+   `consumed_on_dispatch`, `unknown` or `settled`; it is allowed only
+   after the earlier mandate is confirmed `failed` (declined, or
+   reconciled on a confirmed final failure). Reconciliation also
+   refuses a receipt whose amount, beneficiary or key does not match
+   the mandate, leaving it `unknown`.
+
+### Consequences and limitations of the amendment
+
+- **Positive:** the late-commit path is closed by construction and
+  covered by `test_late_commit_after_timeout_cannot_double_pay_invoice`
+  and `test_reissue_allowed_only_after_confirmed_final_failure`;
+  `unknown` can no longer be silently converted into permission to pay
+  again.
+- **Negative / operational cost:** some mandates will stay `unknown`
+  longer, and their business references stay blocked meanwhile. That
+  is deliberate — the alternative is paying twice — but it requires an
+  operations process that chases final outcomes instead of guessing.
+- **Finality must be real.** `confirm_final_failure` in the synthetic
+  gateway stands for a guarantee the real gateway/rail must provide:
+  a definitive rejection record, a closed settlement window, or a
+  tombstoned idempotency key. Where no such guarantee exists, `unknown`
+  must remain `unknown`.
+- **Uniqueness must be transactional in production.** The in-memory
+  check here demonstrates the rule; a real deployment needs a database
+  unique constraint or equivalent, or concurrent issuance can race.
+- **Expired `issued` mandates still block their reference.** No
+  cancel/expire sweep is modelled yet; production needs one, audited,
+  so a stale mandate cannot block an invoice forever.

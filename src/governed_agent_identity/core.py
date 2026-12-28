@@ -10,6 +10,15 @@ Synthetic demonstration only. It models three controls from the paper
    settlement, so a timeout leaves an explicit UNKNOWN state that can
    never double-spend on retry.
 
+Correction (28 December 2026): the first version resolved UNKNOWN to
+FAILED whenever reconciliation found no receipt. That was wrong — "no
+receipt yet" is not "no payment will ever commit", so a payment that
+committed late could be paid a second time under a fresh mandate for
+the same invoice. UNKNOWN now resolves only on a gateway-confirmed
+final outcome, and each mandate carries a required business reference
+(e.g. invoice ID) of which only one live mandate may exist. See
+ADR-001, amendment of 28 December 2026.
+
 Standard library only. Money is integer minor units (paise/cents), never
 floats. Time is injected (`clock`) so tests are deterministic.
 """
@@ -33,6 +42,17 @@ class PolicyDenied(Exception):
 
 class MandateAlreadyConsumed(Exception):
     """Dispatch was attempted on a mandate that already left ISSUED."""
+
+
+class DuplicateBusinessReference(PolicyDenied):
+    """A live mandate already exists for this business reference.
+
+    Raised when issuing a second mandate for the same invoice (or other
+    business reference) while an earlier one is ISSUED, dispatched,
+    UNKNOWN or SETTLED. A new mandate is allowed only after the earlier
+    one is confirmed FAILED. Subclasses PolicyDenied so existing
+    policy-denial handling catches it.
+    """
 
 
 class IdempotencyConflict(Exception):
@@ -334,6 +354,7 @@ class Mandate:
     amount_minor: int
     currency: str
     beneficiary: str
+    business_reference: str          # e.g. "invoice:INV-1"; see issue()
     expires_at: float
     state: MandateState = MandateState.ISSUED
     gateway_receipt_id: Optional[str] = None
@@ -353,11 +374,38 @@ class GatewayReceipt:
     beneficiary: str
 
 
+class GatewayOutcome(Enum):
+    """What the gateway can say about an idempotency key.
+
+    PENDING is not a failure: the payment may still commit. Only
+    SETTLED and FAILED are final, and only a final outcome may resolve
+    a mandate out of UNKNOWN.
+    """
+
+    PENDING = "pending"    # not final; may still commit (or fail)
+    SETTLED = "settled"    # final: the payment exists
+    FAILED = "failed"      # final: the payment will never commit
+
+
+@dataclass
+class GatewayStatus:
+    outcome: GatewayOutcome
+    receipt: Optional[GatewayReceipt] = None  # set iff outcome is SETTLED
+
+    @property
+    def is_final(self) -> bool:
+        return self.outcome is not GatewayOutcome.PENDING
+
+
 class GatewayMode(Enum):
     SUCCESS = "success"
-    DECLINE = "decline"
+    DECLINE = "decline"                              # final refusal
     TIMEOUT_AFTER_COMMIT = "timeout_after_commit"    # paid, answer lost
-    TIMEOUT_BEFORE_COMMIT = "timeout_before_commit"  # never paid
+    # Timed out before commit: the request is in flight and MAY STILL
+    # COMMIT LATE. Its outcome is PENDING until the gateway confirms a
+    # final result (commit_pending / confirm_final_failure below, which
+    # simulate the gateway reaching that final state).
+    TIMEOUT_BEFORE_COMMIT = "timeout_before_commit"
 
 
 class FakePaymentGateway:
@@ -370,6 +418,13 @@ class FakePaymentGateway:
     def __init__(self, mode: GatewayMode = GatewayMode.SUCCESS) -> None:
         self.mode = mode
         self._ledger: Dict[str, GatewayReceipt] = {}
+        # In-flight payments that timed out before commit. They have not
+        # debited yet, but they still may: that is the whole point.
+        self._pending: Dict[str, tuple] = {}   # key -> (amount, beneficiary)
+        # Keys the gateway has confirmed will never commit (declined, or
+        # final failure confirmed). Tombstoned: a late arrival for such
+        # a key is refused, never debited.
+        self._final_failed: set = set()
         self.execute_calls = 0
 
     @property
@@ -379,6 +434,10 @@ class FakePaymentGateway:
     @property
     def total_debited_minor(self) -> int:
         return sum(r.amount_minor for r in self._ledger.values())
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._pending)
 
     def execute(self, idempotency_key: str, amount_minor: int,
                 beneficiary: str) -> GatewayReceipt:
@@ -390,10 +449,25 @@ class FakePaymentGateway:
                 raise IdempotencyConflict(
                     "idempotency key reused with different payment details")
             return existing          # retry: original receipt, no new debit
+        if idempotency_key in self._final_failed:
+            raise PaymentDeclined(
+                "gateway confirmed final failure for this key; "
+                "it will never commit")
+        pending = self._pending.get(idempotency_key)
+        if pending is not None:
+            if pending != (amount_minor, beneficiary):
+                raise IdempotencyConflict(
+                    "idempotency key reused with different payment details")
+            raise PaymentTimeout(
+                "no response; payment is still pending, outcome not final")
         if self.mode is GatewayMode.DECLINE:
+            self._final_failed.add(idempotency_key)
             raise PaymentDeclined("gateway declined the payment")
         if self.mode is GatewayMode.TIMEOUT_BEFORE_COMMIT:
-            raise PaymentTimeout("no response; payment was not committed")
+            self._pending[idempotency_key] = (amount_minor, beneficiary)
+            raise PaymentTimeout(
+                "no response; payment not yet committed and may still "
+                "commit late — outcome pending, not failed")
         receipt = GatewayReceipt(
             receipt_id=f"rcpt-{len(self._ledger) + 1:04d}",
             idempotency_key=idempotency_key,
@@ -404,9 +478,58 @@ class FakePaymentGateway:
             raise PaymentTimeout("no response; payment WAS committed")
         return receipt
 
-    def status(self, idempotency_key: str) -> Optional[GatewayReceipt]:
-        """Reconciliation lookup: the receipt, or None if never paid."""
-        return self._ledger.get(idempotency_key)
+    def status(self, idempotency_key: str) -> GatewayStatus:
+        """Reconciliation lookup with explicit finality.
+
+        SETTLED and FAILED are final. Anything else — in flight, or a
+        key the gateway has never seen (it may still arrive late) — is
+        PENDING. The previous contract returned None for "no receipt",
+        which callers could not distinguish from final failure; that
+        ambiguity caused the double-payment flaw corrected here.
+        """
+        receipt = self._ledger.get(idempotency_key)
+        if receipt is not None:
+            return GatewayStatus(GatewayOutcome.SETTLED, receipt)
+        if idempotency_key in self._final_failed:
+            return GatewayStatus(GatewayOutcome.FAILED)
+        return GatewayStatus(GatewayOutcome.PENDING)
+
+    def commit_pending(self, idempotency_key: str) -> GatewayReceipt:
+        """Simulate an in-flight payment finally committing (late).
+
+        Test/demo control representing the gateway reaching a final
+        settled state after a timeout. Impossible after a confirmed
+        final failure: final means final.
+        """
+        if idempotency_key in self._final_failed:
+            raise ValueError(
+                "cannot commit: gateway already confirmed final failure")
+        pending = self._pending.pop(idempotency_key, None)
+        if pending is None:
+            raise ValueError("no pending payment for this idempotency key")
+        amount_minor, beneficiary = pending
+        receipt = GatewayReceipt(
+            receipt_id=f"rcpt-{len(self._ledger) + 1:04d}",
+            idempotency_key=idempotency_key,
+            amount_minor=amount_minor, beneficiary=beneficiary,
+        )
+        self._ledger[idempotency_key] = receipt
+        return receipt
+
+    def confirm_final_failure(self, idempotency_key: str) -> None:
+        """Simulate the gateway confirming a payment will never commit.
+
+        In a real deployment this confirmation must come from the
+        gateway/rail itself — e.g. a definitive rejection record, a
+        closed settlement window, or a tombstoned idempotency key that
+        makes any late arrival refuse rather than debit. Without such
+        a guarantee, UNKNOWN must stay UNKNOWN (operations queue), not
+        be guessed into FAILED.
+        """
+        if idempotency_key in self._ledger:
+            raise ValueError("cannot fail: payment already settled")
+        self._pending.pop(idempotency_key, None)
+        self._final_failed.add(idempotency_key)
 
 
 class MandateService:
@@ -421,20 +544,65 @@ class MandateService:
         self._clock = clock
         self._mandates: Dict[str, Mandate] = {}
 
+    # States in which a mandate still owns its business reference.
+    # FAILED is absent: a confirmed-failed mandate releases the
+    # reference so a replacement may be issued. Every other state —
+    # including SETTLED (already paid) and UNKNOWN (may yet pay) —
+    # blocks a second mandate for the same invoice.
+    _REFERENCE_BLOCKING_STATES = frozenset({
+        MandateState.ISSUED,
+        MandateState.CONSUMED_ON_DISPATCH,
+        MandateState.UNKNOWN,
+        MandateState.SETTLED,
+    })
+
     def issue(self, mandate_id: str, principal: str, agent_id: str,
               purpose: str, amount_minor: int, currency: str,
-              beneficiary: str, expires_at: float) -> Mandate:
+              beneficiary: str, expires_at: float, *,
+              business_reference: str) -> Mandate:
+        """Issue a mandate for one business obligation.
+
+        `business_reference` (keyword-only, required) identifies the
+        obligation being paid — e.g. "invoice:INV-1". It is required,
+        not optional, because an optional guard is no guard: a caller
+        who forgets it would silently lose duplicate protection, which
+        is exactly how the same invoice gets paid twice. Callers should
+        namespace references ("invoice:...", "refund:..."); uniqueness
+        is enforced across this service, not per agent or beneficiary.
+
+        A second mandate for the same reference is refused while an
+        earlier one is ISSUED, CONSUMED_ON_DISPATCH, UNKNOWN or
+        SETTLED. It is allowed after the earlier mandate is confirmed
+        FAILED (declined, or reconciliation on a gateway-confirmed
+        final failure) — never merely because no receipt was found.
+        """
         if mandate_id in self._mandates:
             raise PolicyDenied(f"mandate {mandate_id!r} already exists")
         if amount_minor <= 0:
             raise PolicyDenied("amount must be positive minor units")
+        if not isinstance(business_reference, str) \
+                or not business_reference.strip():
+            raise PolicyDenied(
+                "business_reference is required and must be non-empty "
+                "(e.g. 'invoice:INV-1')")
+        business_reference = business_reference.strip()
+        for existing in self._mandates.values():
+            if (existing.business_reference == business_reference
+                    and existing.state in self._REFERENCE_BLOCKING_STATES):
+                raise DuplicateBusinessReference(
+                    f"business reference {business_reference!r} already "
+                    f"has mandate {existing.mandate_id!r} in state "
+                    f"{existing.state.value}; reconcile it, or wait for "
+                    "a confirmed failure before issuing a replacement")
         mandate = Mandate(mandate_id, principal, agent_id, purpose,
-                          amount_minor, currency, beneficiary, expires_at)
+                          amount_minor, currency, beneficiary,
+                          business_reference, expires_at)
         self._mandates[mandate_id] = mandate
         self._audit.record("mandate.issued", principal, {
             "mandate": mandate_id, "agent": agent_id,
             "amount_minor": amount_minor, "currency": currency,
             "beneficiary": beneficiary,
+            "business_reference": business_reference,
         })
         return mandate
 
@@ -494,18 +662,61 @@ class MandateService:
 
     def reconcile(self, mandate_id: str,
                   gateway: FakePaymentGateway) -> Mandate:
-        """Resolve UNKNOWN by asking the gateway, never by re-paying."""
+        """Resolve UNKNOWN only on a gateway-confirmed final outcome.
+
+        Pending is not failed. If the gateway cannot yet confirm a
+        final settled/failed outcome, the mandate stays UNKNOWN — the
+        payment may still commit late, and its business reference stays
+        blocked meanwhile. Never re-pay to resolve an unknown.
+
+        Backward compatibility: a legacy gateway whose status() returns
+        a receipt or None (the old contract) can still settle a mandate
+        by returning the receipt, but None no longer marks FAILED,
+        because the old contract cannot distinguish "pending" from
+        "final failure". Such a gateway needs a finality signal before
+        its unknowns can ever be failed.
+        """
         mandate = self.get(mandate_id)
         if mandate.state is not MandateState.UNKNOWN:
             return mandate
-        receipt = gateway.status(mandate.idempotency_key)
-        if receipt is not None:
-            mandate.state = MandateState.SETTLED
-            mandate.gateway_receipt_id = receipt.receipt_id
-            outcome = "settled"
+        status = gateway.status(mandate.idempotency_key)
+        if isinstance(status, GatewayStatus):
+            if not status.is_final:
+                self._audit.record("mandate.reconcile_pending",
+                                   "reconciliation",
+                                   {"mandate": mandate_id,
+                                    "outcome": "pending_not_final"})
+                return mandate
+            if status.outcome is GatewayOutcome.FAILED:
+                mandate.state = MandateState.FAILED
+                self._audit.record("mandate.reconciled", "reconciliation",
+                                   {"mandate": mandate_id,
+                                    "outcome": "failed_confirmed_final"})
+                return mandate
+            receipt = status.receipt
         else:
-            mandate.state = MandateState.FAILED
-            outcome = "failed_no_payment_found"
+            receipt = status  # legacy receipt-or-None contract
+            if receipt is None:
+                self._audit.record("mandate.reconcile_pending",
+                                   "reconciliation",
+                                   {"mandate": mandate_id,
+                                    "outcome": "legacy_no_receipt_not_final"})
+                return mandate
+        if (receipt is None
+                or receipt.idempotency_key != mandate.idempotency_key
+                or receipt.amount_minor != mandate.amount_minor
+                or receipt.beneficiary != mandate.beneficiary):
+            # A receipt that does not match this mandate proves nothing
+            # about this payment. Stay UNKNOWN; surface the conflict.
+            self._audit.record("mandate.reconcile_conflict",
+                               "reconciliation",
+                               {"mandate": mandate_id,
+                                "outcome": "receipt_mismatch"})
+            raise IdempotencyConflict(
+                "gateway receipt does not match mandate "
+                f"{mandate_id!r}; mandate remains UNKNOWN")
+        mandate.state = MandateState.SETTLED
+        mandate.gateway_receipt_id = receipt.receipt_id
         self._audit.record("mandate.reconciled", "reconciliation",
-                           {"mandate": mandate_id, "outcome": outcome})
+                           {"mandate": mandate_id, "outcome": "settled"})
         return mandate

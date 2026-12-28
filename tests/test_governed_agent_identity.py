@@ -12,12 +12,16 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from governed_agent_identity import (  # noqa: E402
     AuditLog,
     AuthorityService,
+    DuplicateBusinessReference,
     FakePaymentGateway,
     GatewayMode,
+    GatewayOutcome,
+    GatewayReceipt,
     IdempotencyConflict,
     MandateAlreadyConsumed,
     MandateService,
     MandateState,
+    PaymentDeclined,
     PolicyDenied,
     PolicyEnforcementPoint,
 )
@@ -50,11 +54,18 @@ class Fixture(unittest.TestCase):
             max_amount_minor=100_000, expires_at=T0 + 3600)
 
     def issue(self, mandate_id="m-001", amount=25_000, agent="agent-payments-01",
-              beneficiary="vendor-acme", expires_at=T0 + 600):
+              beneficiary="vendor-acme", expires_at=T0 + 600,
+              business_reference=None):
+        # Default: one synthetic invoice per mandate, so unrelated tests
+        # never collide. Tests for the duplicate-reference rule pass the
+        # same reference explicitly.
+        if business_reference is None:
+            business_reference = f"invoice:INV-{mandate_id}"
         return self.mandates.issue(
             mandate_id, principal="treasury-ops", agent_id=agent,
             purpose="pay synthetic vendor invoice", amount_minor=amount,
-            currency="INR", beneficiary=beneficiary, expires_at=expires_at)
+            currency="INR", beneficiary=beneficiary, expires_at=expires_at,
+            business_reference=business_reference)
 
 
 class TestDelegation(Fixture):
@@ -213,11 +224,22 @@ class TestTimeoutAndIdempotency(Fixture):
         self.assertEqual(gateway.debit_count, 1)
 
     def test_timeout_before_commit_reconciles_failed_no_reuse(self):
-        self.issue()
+        """CHANGED (correction, 28 Dec 2026): this test originally asserted
+        that reconcile() marks FAILED as soon as no receipt is found.
+        That assumption was the double-payment flaw: "no receipt yet"
+        does not mean "no payment will ever commit". The mandate now
+        stays UNKNOWN while the gateway outcome is pending, and only a
+        gateway-confirmed final failure lets reconcile mark FAILED."""
+        mandate = self.issue()
         gateway = FakePaymentGateway(GatewayMode.TIMEOUT_BEFORE_COMMIT)
         mandate = self.mandates.dispatch("m-001", gateway)
         self.assertIs(mandate.state, MandateState.UNKNOWN)
         self.assertEqual(gateway.debit_count, 0)
+        # No receipt, but also no final outcome: still UNKNOWN.
+        mandate = self.mandates.reconcile("m-001", gateway)
+        self.assertIs(mandate.state, MandateState.UNKNOWN)
+        # The gateway now confirms the payment will never commit.
+        gateway.confirm_final_failure(mandate.idempotency_key)
         mandate = self.mandates.reconcile("m-001", gateway)
         self.assertIs(mandate.state, MandateState.FAILED)
         # Even a reconciled-failed mandate is never reused; issue a new one.
@@ -242,6 +264,138 @@ class TestTimeoutAndIdempotency(Fixture):
         with self.assertRaises(IdempotencyConflict):
             gateway.execute(mandate.idempotency_key, 99_000, "vendor-acme")
         self.assertEqual(gateway.debit_count, 1)
+
+
+class TestLateCommitAndBusinessReference(Fixture):
+    """Correction tests: a timed-out payment that commits late must not
+    be payable a second time under a fresh mandate for the same invoice.
+    Two controls, either of which alone would have prevented the double
+    debit: (1) UNKNOWN until the gateway confirms a final outcome;
+    (2) one live mandate per business reference (invoice)."""
+
+    def test_late_commit_after_timeout_cannot_double_pay_invoice(self):
+        mandate = self.issue(business_reference="invoice:INV-1")
+        gateway = FakePaymentGateway(GatewayMode.TIMEOUT_BEFORE_COMMIT)
+        mandate = self.mandates.dispatch("m-001", gateway)
+        self.assertIs(mandate.state, MandateState.UNKNOWN)
+        # Reconcile finds no receipt, but the outcome is not final.
+        self.assertIs(gateway.status(mandate.idempotency_key).outcome,
+                      GatewayOutcome.PENDING)
+        mandate = self.mandates.reconcile("m-001", gateway)
+        self.assertIs(mandate.state, MandateState.UNKNOWN)
+        # A replacement mandate for the same invoice is refused.
+        with self.assertRaises(DuplicateBusinessReference):
+            self.issue("m-002", business_reference="invoice:INV-1")
+        # The first payment commits late; reconciliation settles it.
+        gateway.commit_pending(mandate.idempotency_key)
+        mandate = self.mandates.reconcile("m-001", gateway)
+        self.assertIs(mandate.state, MandateState.SETTLED)
+        self.assertEqual(gateway.debit_count, 1)
+        self.assertEqual(gateway.total_debited_minor, 25_000)
+        # Settled also blocks: the invoice is paid, full stop.
+        with self.assertRaises(DuplicateBusinessReference):
+            self.issue("m-003", business_reference="invoice:INV-1")
+        self.assertEqual(gateway.debit_count, 1)
+
+    def test_reissue_allowed_only_after_confirmed_final_failure(self):
+        mandate = self.issue(business_reference="invoice:INV-2")
+        gateway = FakePaymentGateway(GatewayMode.TIMEOUT_BEFORE_COMMIT)
+        self.mandates.dispatch("m-001", gateway)
+        with self.assertRaises(DuplicateBusinessReference):
+            self.issue("m-002", business_reference="invoice:INV-2")
+        gateway.confirm_final_failure(mandate.idempotency_key)
+        # Final failure is final: the late commit is now impossible.
+        with self.assertRaises(ValueError):
+            gateway.commit_pending(mandate.idempotency_key)
+        with self.assertRaises(PaymentDeclined):
+            gateway.execute(mandate.idempotency_key, 25_000, "vendor-acme")
+        mandate = self.mandates.reconcile("m-001", gateway)
+        self.assertIs(mandate.state, MandateState.FAILED)
+        # Only now may a new mandate for the same invoice be issued.
+        self.issue("m-002", business_reference="invoice:INV-2")
+        gateway.mode = GatewayMode.SUCCESS  # gateway recovered
+        mandate = self.mandates.dispatch("m-002", gateway)
+        self.assertIs(mandate.state, MandateState.SETTLED)
+        self.assertEqual(gateway.debit_count, 1)
+
+    def test_business_reference_blocks_while_issued(self):
+        self.issue(business_reference="invoice:INV-3")
+        with self.assertRaises(DuplicateBusinessReference):
+            self.issue("m-002", business_reference="invoice:INV-3")
+        # A different invoice is unaffected.
+        self.issue("m-002", business_reference="invoice:INV-4")
+
+    def test_business_reference_blocks_while_consumed_on_dispatch(self):
+        # CONSUMED_ON_DISPATCH is transient inside dispatch(); set it
+        # directly to prove the guard covers that state too.
+        mandate = self.issue(business_reference="invoice:INV-5")
+        mandate.state = MandateState.CONSUMED_ON_DISPATCH
+        with self.assertRaises(DuplicateBusinessReference):
+            self.issue("m-002", business_reference="invoice:INV-5")
+
+    def test_decline_is_confirmed_failure_so_reissue_is_allowed(self):
+        self.issue(business_reference="invoice:INV-6")
+        gateway = FakePaymentGateway(GatewayMode.DECLINE)
+        mandate = self.mandates.dispatch("m-001", gateway)
+        self.assertIs(mandate.state, MandateState.FAILED)
+        self.issue("m-002", business_reference="invoice:INV-6")
+        gateway.mode = GatewayMode.SUCCESS
+        self.assertIs(self.mandates.dispatch("m-002", gateway).state,
+                      MandateState.SETTLED)
+        self.assertEqual(gateway.debit_count, 1)
+
+    def test_business_reference_is_required_and_non_empty(self):
+        with self.assertRaises(TypeError):
+            self.mandates.issue(
+                "m-001", principal="treasury-ops",
+                agent_id="agent-payments-01", purpose="pay invoice",
+                amount_minor=25_000, currency="INR",
+                beneficiary="vendor-acme", expires_at=T0 + 600)
+        for bad in ("", "   ", None):
+            with self.assertRaises(PolicyDenied):
+                self.mandates.issue(
+                    "m-bad", principal="treasury-ops",
+                    agent_id="agent-payments-01", purpose="pay invoice",
+                    amount_minor=25_000, currency="INR",
+                    beneficiary="vendor-acme", expires_at=T0 + 600,
+                    business_reference=bad)
+
+    def test_legacy_gateway_without_finality_never_marks_failed(self):
+        """Backward compatibility, safely: a gateway whose status()
+        still returns receipt-or-None (the old contract) can settle a
+        mandate, but a None can no longer mark it FAILED, because the
+        old contract cannot distinguish pending from final failure."""
+        mandate = self.issue(business_reference="invoice:INV-7")
+        gateway = FakePaymentGateway(GatewayMode.TIMEOUT_BEFORE_COMMIT)
+        self.mandates.dispatch("m-001", gateway)
+
+        class LegacyGateway:
+            def __init__(self, receipt):
+                self._receipt = receipt
+
+            def status(self, idempotency_key):
+                return self._receipt
+
+        mandate = self.mandates.reconcile("m-001", LegacyGateway(None))
+        self.assertIs(mandate.state, MandateState.UNKNOWN)
+        receipt = GatewayReceipt("rcpt-legacy", mandate.idempotency_key,
+                                 25_000, "vendor-acme")
+        mandate = self.mandates.reconcile("m-001", LegacyGateway(receipt))
+        self.assertIs(mandate.state, MandateState.SETTLED)
+
+    def test_reconcile_refuses_receipt_that_does_not_match_mandate(self):
+        mandate = self.issue(business_reference="invoice:INV-8")
+        gateway = FakePaymentGateway(GatewayMode.TIMEOUT_BEFORE_COMMIT)
+        self.mandates.dispatch("m-001", gateway)
+
+        class WrongReceiptGateway:
+            def status(self, idempotency_key):
+                return GatewayReceipt("rcpt-wrong", idempotency_key,
+                                      99_000, "vendor-acme")
+
+        with self.assertRaises(IdempotencyConflict):
+            self.mandates.reconcile("m-001", WrongReceiptGateway())
+        self.assertIs(self.mandates.get("m-001").state, MandateState.UNKNOWN)
 
 
 class TestAuditEvidence(Fixture):

@@ -2,9 +2,13 @@
 
 from .core import (
     AuditLog,
+    DuplicateBusinessReference,
     AuthorityService,
     FakePaymentGateway,
     GatewayMode,
+    GatewayOutcome,
+    GatewayReceipt,
+    GatewayStatus,
     IdempotencyConflict,
     Mandate,
     MandateAlreadyConsumed,
@@ -19,9 +23,13 @@ from .core import (
 
 __all__ = [
     "AuditLog",
+    "DuplicateBusinessReference",
     "AuthorityService",
     "FakePaymentGateway",
     "GatewayMode",
+    "GatewayOutcome",
+    "GatewayReceipt",
+    "GatewayStatus",
     "IdempotencyConflict",
     "Mandate",
     "MandateAlreadyConsumed",
